@@ -2323,7 +2323,7 @@ End;
 { Designer 26 and on 25.8.1.18 (read and written, issue #105). On AD 23.2  }
 { it is an undeclared identifier, which a Try does not catch: the script    }
 { halts in the debugger. Gate on the major version, the way via templates  }
-{ are gated in PCB.pas; 24 is not measured, so it stays out.               }
+{ are gated in PCB.pas; 24.0.1.36 also passed read and write tests.        }
 Function PadPasteFlagSupported(Dummy : Integer) : Boolean;
 Var
     Ver : String;
@@ -2333,7 +2333,7 @@ Begin
     Try Ver := Client.GetProductVersion; Except Ver := ''; End;
     Major := 0;
     If Pos('.', Ver) > 1 Then Major := StrToIntDef(Copy(Ver, 1, Pos('.', Ver) - 1), 0);
-    Result := Major >= 25;
+    Result := (Major >= 25) Or (Ver = '24.0.1') Or (Pos('24.0.1.', Ver) = 1);
 End;
 
 { A pad's top paste opening flag, as JSON: true, false, or null when the     }
@@ -14616,7 +14616,7 @@ Begin
         Ok := False;
         If Pos('paste flag', Notes) = 0 Then
             Notes := Notes + 'paste flag: the pad paste on/off flag needs '
-                + 'Altium Designer 25 or later; it was not changed;';
+                + 'Altium Designer 24.0.1 or 25 or later; it was not changed;';
     End
     Else If (Str = 'true') Or (Str = 'false') Then
     Begin
@@ -23817,6 +23817,217 @@ Begin
     Try PcbLib.SetState_CurrentComponent(Cur); Except NoteWriteFailed('settle current footprint (a later walk may meet a primitive twice)'); End;
 End;
 
+{ Independent mask shapes are not controlled by the expansion cache alone.
+  AD24 uses eNoShape on the mask layer for expansion-based shapes. }
+Function MaskShapeJson(Pad : IPCB_Pad; MaskLayer : Integer) : String;
+Var
+    RawShape, Expansion : Integer;
+    ShapeName, Source : String;
+    Cache : TPadCache;
+Begin
+    RawShape := Pad.GetState_StackShapeOnLayer(MaskLayer);
+    Cache := Pad.GetState_Cache;
+    Source := 'rule';
+    If MaskLayer = eTopPaste Then
+    Begin
+        Expansion := Cache.PasteMaskExpansion;
+        If Cache.PasteMaskExpansionValid = eCacheManual Then Source := 'manual';
+    End
+    Else
+    Begin
+        Expansion := Cache.SolderMaskExpansion;
+        If Cache.SolderMaskExpansionValid = eCacheManual Then Source := 'manual';
+    End;
+    ShapeName := 'other';
+    If RawShape = eNoShape Then ShapeName := Source + '_expansion'
+    Else If RawShape = eRounded Then ShapeName := 'round'
+    Else If RawShape = eRectangular Then ShapeName := 'rectangular'
+    Else If RawShape = eOctagonal Then ShapeName := 'octagonal'
+    Else If RawShape = eRoundedRectangular Then ShapeName := 'roundrect'
+    Else If RawShape = eCustomShape Then ShapeName := 'custom';
+    Result := '{"shape":"' + ShapeName + '","stack_shape":' + IntToStr(RawShape)
+        + ',"expansion_source":"' + Source + '","expansion_state":"'
+        + CacheStateName(Pad, MaskLayer <> eTopPaste) + '","expansion_mm":'
+        + FloatToJsonStr(CoordToMM(Expansion));
+    If MaskLayer = eTopPaste Then Result := Result + ',"enabled":' + PadPasteTopJson(Pad);
+    Result := Result + '}';
+End;
+
+{ Keep the version check inside the setter too. An unknown property on an
+  older build halts the interpreter, even inside Try/Except. }
+Procedure SetPadTopPasteFlag(Pad : IPCB_Pad; Enabled : Boolean);
+Begin
+    If Not PadPasteFlagSupported(0) Then Exit;
+    Pad.SetState_IsTopPasteEnabled(Enabled);
+End;
+
+Function Lib_PadAperture(Params : String; RequestId : String; Paste : Boolean) : String;
+Var
+    PcbLib : IPCB_Library;
+    LibIter : IPCB_LibraryIterator;
+    GrpIter : IPCB_GroupIterator;
+    Footprint, Target : IPCB_LibComponent;
+    Pad, Found : IPCB_Pad;
+    Cache, OldCache : TPadCache;
+    Seen : TStringList;
+    FpName, PadName, LibPath, FocusedPath, Shape, Side, BeforeJson, AfterJson,
+        Addr, Failure : String;
+    Count, MaskLayer, OldShape : Integer;
+    WritesOk, RollbackOk, OldEnabled : Boolean;
+Begin
+    FpName := ExtractJsonValue(Params, 'footprint_name');
+    PadName := ExtractJsonValue(Params, 'pad_name');
+    LibPath := ExtractJsonValue(Params, 'library_path');
+    Shape := LowerCase(ExtractJsonValue(Params, 'shape'));
+    Side := LowerCase(ExtractJsonValue(Params, 'side'));
+    If Side = '' Then Side := 'top';
+    If (FpName = '') Or (PadName = '') Or (LibPath = '') Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_TARGET', 'library_path, footprint_name and pad_name are required');
+        Exit;
+    End;
+    If ((Side <> 'top') And (Side <> 'bottom')) Or
+       ((Shape <> '') And (Shape <> 'rule_expansion') And (Shape <> 'manual_expansion')) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_SHAPE', 'side: top/bottom; shape: rule_expansion/manual_expansion, or omit to read');
+        Exit;
+    End;
+    PcbLib := PCBServer.GetCurrentPCBLibrary;
+    If PcbLib = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_PCBLIB', 'Focus the target PcbLib first');
+        Exit;
+    End;
+    FocusedPath := PcbLib.Board.FileName;
+    If (LibPath <> '') And (UpperCase(LibPath) <> UpperCase(FocusedPath)) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'WRONG_LIBRARY', 'Focused library differs from library_path');
+        Exit;
+    End;
+    Target := Nil;
+    LibIter := PcbLib.LibraryIterator_Create;
+    Try
+        Footprint := LibIter.FirstPCBObject;
+        While Footprint <> Nil Do
+        Begin
+            If UpperCase(Footprint.Name) = UpperCase(FpName) Then
+            Begin Target := Footprint; Break; End;
+            Footprint := LibIter.NextPCBObject;
+        End;
+    Finally
+        PcbLib.LibraryIterator_Destroy(LibIter);
+    End;
+    If Target = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_FOOTPRINT', 'Footprint not found');
+        Exit;
+    End;
+    Found := Nil;
+    Count := 0;
+    Seen := TStringList.Create;
+    GrpIter := Target.GroupIterator_Create;
+    Try
+        GrpIter.AddFilter_ObjectSet(MkSet(ePadObject));
+        Pad := GrpIter.FirstPCBObject;
+        While Pad <> Nil Do
+        Begin
+            Addr := IntToStr(Pad.I_ObjectAddress);
+            If (UpperCase(Pad.Name) = UpperCase(PadName)) And (Seen.IndexOf(Addr) < 0) Then
+            Begin
+                Seen.Add(Addr);
+                Count := Count + 1;
+                Found := Pad;
+            End;
+            Pad := GrpIter.NextPCBObject;
+        End;
+    Finally
+        Target.GroupIterator_Destroy(GrpIter);
+        Seen.Free;
+    End;
+    If Count <> 1 Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'AMBIGUOUS_PAD', 'Expected one unique pad; found ' + IntToStr(Count));
+        Exit;
+    End;
+    MaskLayer := eTopSolder;
+    If Side = 'bottom' Then MaskLayer := eBottomSolder;
+    OldEnabled := False;
+    If Paste Then
+    Begin
+        If (Side <> 'top') Or (Shape = 'manual_expansion') Or
+           (Found.Layer <> eTopLayer) Or (Found.HoleSize <> 0) Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'BAD_PASTE_TARGET', 'Only top SMD pads and rule expansion are supported');
+            Exit;
+        End;
+        If PadPasteTopJson(Found) = 'null' Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_PASTE_FLAG', 'Cannot read Top Paste enablement on this Altium build');
+            Exit;
+        End;
+        OldEnabled := PadPasteTopJson(Found) = 'true';
+        MaskLayer := eTopPaste;
+    End;
+    Try
+        OldShape := Found.GetState_StackShapeOnLayer(MaskLayer);
+        OldCache := Found.GetState_Cache;
+        BeforeJson := MaskShapeJson(Found, MaskLayer);
+    Except
+        Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_MASK_SHAPE', 'This Altium build does not expose mask stack shapes');
+        Exit;
+    End;
+    WritesOk := True;
+    RollbackOk := True;
+    Failure := '';
+    If Shape <> '' Then
+    Begin
+        PCBServer.PreProcess;
+        Try
+            PCBServer.SendMessageToRobots(Found.I_ObjectAddress, c_Broadcast, PCBM_BeginModify, c_NoEventData);
+            Try
+                Found.SetState_StackShapeOnLayer(MaskLayer, eNoShape);
+                If Paste And (Not OldEnabled) Then SetPadTopPasteFlag(Found, True);
+                Cache := Found.GetState_Cache;
+                If Paste Then Cache.PasteMaskExpansionValid := eCacheInvalid
+                Else If Shape = 'rule_expansion' Then Cache.SolderMaskExpansionValid := eCacheInvalid
+                Else Cache.SolderMaskExpansionValid := eCacheManual;
+                Found.SetState_Cache := Cache;
+                Cache := Found.GetState_Cache;
+                WritesOk := Found.GetState_StackShapeOnLayer(MaskLayer) = eNoShape;
+                If Paste Then
+                    WritesOk := WritesOk And (Cache.PasteMaskExpansionValid <> eCacheManual)
+                        And (PadPasteTopJson(Found) = 'true')
+                Else If Shape = 'rule_expansion' Then
+                    WritesOk := WritesOk And (Cache.SolderMaskExpansionValid <> eCacheManual)
+                Else WritesOk := WritesOk And (Cache.SolderMaskExpansionValid = eCacheManual);
+            Except
+                WritesOk := False;
+                Failure := 'Native mask shape write failed';
+            End;
+            If Not WritesOk Then
+            Begin
+                Try
+                    Found.SetState_StackShapeOnLayer(MaskLayer, OldShape);
+                    If Paste Then SetPadTopPasteFlag(Found, OldEnabled);
+                    Found.SetState_Cache := OldCache;
+                    RollbackOk := MaskShapeJson(Found, MaskLayer) = BeforeJson;
+                Except RollbackOk := False; End;
+            End;
+            PCBServer.SendMessageToRobots(Found.I_ObjectAddress, c_Broadcast, PCBM_EndModify, c_NoEventData);
+        Finally
+            PCBServer.PostProcess;
+        End;
+        PcbLib.Board.GraphicallyInvalidate;
+    End;
+    AfterJson := MaskShapeJson(Found, MaskLayer);
+    Result := BuildSuccessResponse(RequestId,
+        '{"success":' + BoolToJsonStr(WritesOk) + ',"modified":' + BoolToJsonStr((Shape <> '') And WritesOk)
+        + ',"saved":false,"library_path":"' + EscapeJsonString(FocusedPath)
+        + '","footprint":"' + EscapeJsonString(FpName) + '","pad":"' + EscapeJsonString(PadName)
+        + '","side":"' + Side + '","before":' + BeforeJson + ',"after":' + AfterJson
+        + ',"rollback_ok":' + BoolToJsonStr(RollbackOk) + ',"error":"' + Failure + '"}');
+End;
+
 Function HandleLibraryCommand(Action : String; Params : String; RequestId : String) : String;
 Var
     SweepLibs, SweepAction, OnePath, OneParams, OneReply : String;
@@ -24052,6 +24263,8 @@ Begin
         'set_model_name':       Result := Lib_SetModelName(Params, RequestId);
         'set_model_source':     Result := Lib_SetModelSource(Params, RequestId);
         'probe_footprint':      Result := Lib_ProbeFootprint(Params, RequestId);
+        'pad_mask_shape':       Result := Lib_PadAperture(Params, RequestId, False);
+        'pad_top_paste_shape':  Result := Lib_PadAperture(Params, RequestId, True);
         'get_pad_geometry':     Result := Lib_GetPadGeometry(Params, RequestId);
         'get_footprint_primitives': Result := Lib_GetFootprintPrimitives(Params, RequestId);
         'select_footprint_primitives': Result := Lib_SelectFootprintPrimitives(Params, RequestId);

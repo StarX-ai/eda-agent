@@ -758,7 +758,7 @@ Begin
             Ok := False;
             If Pos('paste flag', Notes) = 0 Then
                 Notes := Notes + 'paste flag: the pad paste on/off flag needs '
-                    + 'Altium Designer 25 or later; it was not changed;';
+                    + 'Altium Designer 24.0.1 or 25 or later; it was not changed;';
         End
         Else
         Begin

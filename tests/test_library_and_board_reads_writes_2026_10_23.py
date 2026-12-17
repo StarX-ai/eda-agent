@@ -118,7 +118,7 @@ def test_a_custom_pad_exported_to_kicad_is_named(monkeypatch):
 def test_the_paste_flag_refusal_names_25():
     body = _src("Library.pas")
     assert "Altium Designer 26 or later" not in body
-    assert "'Altium Designer 25 or later; it was not changed;'" in body
+    assert "'Altium Designer 24.0.1 or 25 or later; it was not changed;'" in body
 
 
 # -- #106: footprint delete ----------------------------------------------------

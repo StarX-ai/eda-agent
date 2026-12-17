@@ -8875,6 +8875,201 @@ def register_library_tools(mcp):
         )
 
     @mcp.tool()
+    async def lib_pad_mask_shape(
+        footprint_name: str, pad_name: str, library_path: str,
+        side: str = "top", shape: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Read a pad's actual top or bottom solder mask shape in the focused PcbLib.
+
+        Omit shape to inspect. Set rule_expansion or manual_expansion to
+        remove a fixed shape. Both sides share the expansion source.
+        Does not save. The pad name must be unique in the footprint.
+        """
+        if side not in ("top", "bottom") or shape not in (
+                None, "rule_expansion", "manual_expansion"):
+            return {"success": False, "error": "Invalid side or solder shape"}
+        params = dict(footprint_name=footprint_name, pad_name=pad_name,
+                      library_path=library_path, side=side)
+        if shape:
+            params["shape"] = shape
+        return await get_bridge().send_command_async("library.pad_mask_shape", params)
+
+    @mcp.tool()
+    async def lib_pad_top_paste_shape(
+        footprint_name: str, pad_name: str, library_path: str,
+        shape: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Read a top SMD pad's Top Paste shape, enablement and expansion source.
+
+        Set shape to rule_expansion to enable paste and remove a fixed
+        aperture. Requires the focused PcbLib and a unique pad name. Does not save.
+        """
+        if shape not in (None, "rule_expansion"):
+            return {"success": False, "error": "Only rule_expansion is supported"}
+        params = dict(footprint_name=footprint_name, pad_name=pad_name,
+                      library_path=library_path, side="top")
+        if shape:
+            params["shape"] = shape
+        return await get_bridge().send_command_async("library.pad_top_paste_shape", params)
+
+    @mcp.tool()
+    async def lib_apply_pad_rules(
+        footprint_name: str, library_path: str, paste_pads: list[str],
+        apply: bool = False, mask_pads: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Audit the focused, saved PcbLib for fixed solder and Top Paste shapes.
+
+        mask_pads defaults to every pad on both solder sides. List only
+        ordinary top SMD terminals in paste_pads. Pass [] to skip either.
+        Default is read-only. With apply=True, back up in Altium, set Rule
+        Expansion where needed, save, reopen and check copper and apertures.
+        Special paste designs need individual review. If a write fails,
+        earlier edits may be unsaved in the editor. Check writes and backup.
+        """
+        from uuid import uuid4
+        from ..checkpoint import _altium_copy, _hash_file
+
+        path = Path(library_path)
+        result: dict[str, Any] = dict(
+            success=False, applied=False, reopened=False, footprint=footprint_name,
+            library_path=library_path, before=[], writes=[], readback=[])
+        bridge = get_bridge()
+        key = dict(footprint_name=footprint_name, library_path=library_path)
+        file = {"file_path": library_path}
+
+        def require(condition, message):
+            if not condition:
+                raise ValueError(message)
+
+        async def active(clean=True):
+            doc = await bridge.send_command_async(
+                "application.get_active_document", {"front": "true"})
+            require(same_file(doc.get("file_path", ""), library_path)
+                    and (not clean or doc.get("modified") is False),
+                    "Focus the exact saved PcbLib first. Check for unsaved edits.")
+
+        def target(reply):
+            return (reply.get("name") == footprint_name
+                    and same_file(reply.get("library_path", ""), library_path))
+
+        async def geometry():
+            geo = await lib_get_pad_geometry(**key)
+            require(target(geo), "Library or footprint mismatch")
+            rows = geo["pads"]
+            require(len(rows) == geo["pad_count"] and rows, "Missing pad geometry")
+            names = {row["name"].strip().casefold() for row in rows}
+            require(len(names) == len(rows) and "" not in names,
+                    "Blank or duplicate pad names")
+            return {row["name"]: row for row in rows}
+
+        def copper(pads):
+            # Addresses and selection can change on reopen.
+            return {name: {k: v for k, v in row.items() if k not in ("id", "selected")
+                           and not k.startswith(("mask_", "paste_"))}
+                    for name, row in pads.items()}
+
+        def passed(item):
+            state = item["after"]
+            return (state["stack_shape"] == 0 and state["shape"] == "rule_expansion"
+                    and state["expansion_source"] == "rule"
+                    and (item["kind"] != "paste" or state.get("enabled") is True))
+
+        async def inspect_pad(name, kind, side, write=False):
+            shape = "rule_expansion" if write else None
+            if kind == "paste":
+                reply = await lib_pad_top_paste_shape(**key, pad_name=name, shape=shape)
+            else:
+                reply = await lib_pad_mask_shape(**key, pad_name=name, side=side, shape=shape)
+            require(reply.get("success") and reply.get("modified") is write
+                    and reply.get("pad") == name and reply.get("side") == side
+                    and reply.get("footprint") == footprint_name
+                    and same_file(reply.get("library_path", ""), library_path),
+                    f"Failed {kind} {side} pad {name}: {reply}")
+            return dict(kind=kind, pad=name, side=side, modified=write,
+                        before=reply["before"], after=reply["after"])
+
+        try:
+            require(path.is_absolute() and path.suffix.lower() == ".pcblib"
+                    and path.is_file() and "|" not in library_path,
+                    "Use an existing absolute PcbLib path")
+            await active()
+            original = _hash_file(path)
+            result.update(original_sha256=original, pcblib_sha256=original)
+            pads = await geometry()
+            masks = list(pads) if mask_pads is None else mask_pads
+            for names in (masks, paste_pads):
+                require(len(names) == len(set(names)) and set(names) <= set(pads),
+                        "Unknown or duplicate pad selection")
+            require(masks or paste_pads, "Nothing selected")
+            for name in paste_pads:
+                require(pads[name]["layer"] == "top" and pads[name]["hole_mm"] == 0,
+                        f"{name} is not a top SMD pad")
+            if paste_pads:
+                prim = await lib_get_footprint_primitives(
+                    **key, kinds="track|arc|fill|region|text", mask=True)
+                require(target(prim), "Missing footprint primitives")
+                for group in ("tracks", "arcs", "fills", "regions", "texts"):
+                    for obj in prim[group]:
+                        layer = re.sub("[^a-z]", "", obj.get("layer", "").lower())
+                        require(obj.get("layer_id") != 35 and layer not in (
+                            "toppaste", "toppastemask") and not obj.get("paste_enabled"),
+                            "Independent paste primitives require review")
+            plan = [(n, "mask", side) for n in masks for side in ("top", "bottom")]
+            plan.extend((n, "paste", "top") for n in paste_pads)
+            for args in plan:
+                result["before"].append(await inspect_pad(*args))
+            changes = [args for args, row in zip(plan, result["before"]) if not passed(row)]
+            result.update(total=len(plan), needs_change=len(changes),
+                          passed=len(plan) - len(changes))
+            if not apply or not changes:
+                result.update(success=True, verified=not changes, readback=result["before"])
+                return result
+            for row in result["before"]:
+                if row["kind"] == "paste":
+                    state = row["after"]
+                    require(state.get("enabled") is True and state["expansion_source"] == "rule"
+                            and state["stack_shape"] in (0, 1),
+                            "Disabled, manual or custom paste requires individual review")
+            await active()
+            require(_hash_file(path) == original, "Library changed during audit")
+            backup = (Path(get_config().workspace_dir) / "backups" / "pad_rules"
+                      / uuid4().hex / path.name)
+            backup.parent.mkdir(parents=True, exist_ok=False)
+            error = await _altium_copy(bridge, path, backup)
+            require(not error and backup.stat().st_size, f"Backup failed: {error}")
+            result.update(backup=str(backup), backup_sha256=_hash_file(backup))
+            await active()
+            require(_hash_file(path) == original, "Library changed during backup")
+            for args in changes:
+                row = await inspect_pad(*args, write=True)
+                result["writes"].append(row)
+                require(passed(row), "Immediate verification failed")
+            await active(clean=False)
+            require(_hash_file(path) == original, "On-disk file changed before save")
+            saved = await bridge.send_command_async("application.save_document", file, timeout=60.0)
+            require(saved.get("saved") and _hash_file(path) != original, "No confirmed save")
+            result.update(applied=True, pcblib_sha256=_hash_file(path))
+            await active()
+            closed = await bridge.send_command_async("application.close_document", file, timeout=120.0)
+            require(closed.get("closed") and not closed.get("discarded"), "Close not confirmed")
+            await bridge.send_command_async("application.run_process", dict(
+                **file, process_name="WorkspaceManager:OpenObject",
+                parameters="ObjectKind=Document|FileName=" + library_path))
+            await bridge.send_command_async("application.set_active_document", file)
+            await active()
+            result["reopened"] = True
+            require(copper(pads) == copper(await geometry()), "Copper geometry changed")
+            for args in plan:
+                result["readback"].append(await inspect_pad(*args))
+            result["passed"] = sum(passed(row) for row in result["readback"])
+            require(result["passed"] == len(plan) and _hash_file(path) == result["pcblib_sha256"],
+                    "Persisted verification failed")
+            result.update(success=True, verified=True)
+        except Exception as exc:
+            result.update(error=str(exc), verified=False)
+        return result
+
+    @mcp.tool()
     async def lib_get_pad_geometry(
         footprint_name: str,
         library_path: str = "",
@@ -9051,7 +9246,7 @@ def register_library_tools(mcp):
             mask_from_hole_edge: Measure the mask from the drill edge.
             paste_top_enabled: The top paste opening on or off; holds
                 only on a manual paste expansion (made manual first).
-                Not before Altium Designer 25.
+                Available on Altium Designer 24.0.1 and 25 or later.
             x, y: Move the pad from the footprint origin; one pad only.
             new_name: Renumber the pad.
             clear_name: True leaves the pad without a name: a pad the part
