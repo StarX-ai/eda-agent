@@ -23,3 +23,15 @@ call the `design_autonomy_guide` tool, or invoke the `autonomous_design` MCP
 prompt. Both need the design harness, which the Altium and EasyEDA backends
 register and the KiCad backend does not.
 See [../docs/AUTONOMOUS_DESIGN.md](../docs/AUTONOMOUS_DESIGN.md).
+
+## lcsc-ad-library
+
+Downloads an LCSC part by C number and uses Altium Designer with the
+eda-agent bridge to create and verify SchLib and PcbLib files. The STEP
+review includes bottom views for recessed LCEDA or EasyEDA marks.
+
+Copy the entire [lcsc-ad-library](lcsc-ad-library/) directory into your
+client's skills directory, including `scripts/`, `references/` and `agents/`.
+See [SKILL.md](lcsc-ad-library/SKILL.md) for the workflow and the
+[STEP review guide](lcsc-ad-library/references/lceda-logo-cleanup.md)
+for the separate CAD dependencies and visual checks.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "立创器件下载与 AD 库生成"
+  short_description: "按 C 编号生成 AD 库，检查六面并清除立创凸标和凹刻，嵌入 STEP 并校验"
+  default_prompt: "使用 $lcsc-ad-library 下载 C112573 的器件数据并直接生成 SchLib、PcbLib，用面色和轮廓检查六面，清除 LCEDA／EasyEDA 凸标及底面等处的凹刻，嵌入核验后的 STEP，删除机械层二维图形，设置规则阻焊并检查普通顶层贴片焊盘的 Top Paste，保存重开校验并打包。"
